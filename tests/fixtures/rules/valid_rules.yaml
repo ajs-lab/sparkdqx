@@ -1,0 +1,43 @@
+suite: customer_onboarding_dq
+
+checks:
+  # --- Completeness ---
+  - check_id: is_not_null
+    column: customer_id
+    severity: ERROR
+    params:
+      null_equivalents: ["N/A", "NA", "null", "NULL", "-", "unknown", ""]
+
+  - check_id: is_not_null
+    column: email
+    severity: ERROR
+
+  - check_id: is_not_null
+    column: name
+    severity: ERROR
+
+  # --- Validity ---
+  - check_id: value_between
+    column: age
+    severity: ERROR
+    params:
+      min: 0
+      max: 130
+
+  - check_id: in_set
+    column: region
+    severity: ERROR
+    params:
+      allowed_values: ["EMEA", "APAC", "NA"]
+
+  # --- Conformity (warnings) ---
+  - check_id: is_email
+    column: email
+    severity: WARNING
+
+  # --- Custom SQL ---
+  - check_id: sql_expression
+    expression: "revenue >= 0"
+    error_message: "Revenue must be non-negative"
+    pillar: VALIDITY
+    severity: ERROR
