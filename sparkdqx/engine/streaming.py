@@ -8,7 +8,8 @@ Publisher : ajslab  |  Product : ajslab-sparkdqx
 
 from __future__ import annotations
 
-from typing import List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Union
 
 from pyspark.sql import DataFrame
 from pyspark.sql.streaming import StreamingQuery
@@ -21,12 +22,22 @@ class StreamingDQEngine:
     """Data quality engine for Structured Streaming DataFrames.
 
     Uses ``foreachBatch`` to apply the batch ``PredicateEngine`` per micro-batch.
-    Metadata checks are executed once at stream start (schema is invariant).
 
     Parameters
     ----------
     checks:
-        List of row-level ``BaseCheck`` instances.
+        List of row-level ``BaseCheck`` instances.  Mutually exclusive with
+        ``rules``.
+    rules:
+        Alternative to ``checks``.  Accepts the same values as ``RuleLoader``:
+
+        * ``str`` / ``Path`` ending in ``.yaml`` or ``.yml`` — loaded via
+          ``RuleLoader.from_yaml``.
+        * ``str`` / ``Path`` ending in ``.json`` — loaded via
+          ``RuleLoader.from_json``.
+        * ``dict`` or ``list`` — loaded via ``RuleLoader.from_dict``.
+        * ``List[BaseCheck]`` — used directly (same as ``checks``).
+
     pass_sink:
         Path or table name for passing records.
     quarantine_sink:
@@ -45,8 +56,9 @@ class StreamingDQEngine:
 
     def __init__(
         self,
-        checks: List[BaseCheck],
+        checks: Optional[List[BaseCheck]] = None,
         *,
+        rules: Optional[Union[str, Path, Dict, List]] = None,
         pass_sink: str,
         quarantine_sink: str,
         sink_format: str = "delta",
@@ -55,6 +67,12 @@ class StreamingDQEngine:
         warnings: bool = False,
         suite_name: str = "streaming_default",
     ) -> None:
+        if checks is not None and rules is not None:
+            raise ValueError("Provide either 'checks' or 'rules', not both.")
+        if rules is not None:
+            checks = self._load_rules(rules)
+        if checks is None:
+            raise ValueError("Either 'checks' or 'rules' must be provided.")
         self.checks = checks
         self.pass_sink = pass_sink
         self.quarantine_sink = quarantine_sink
@@ -63,6 +81,30 @@ class StreamingDQEngine:
         self.trigger_interval = trigger_interval
         self.warnings = warnings
         self.suite_name = suite_name
+
+    @staticmethod
+    def _load_rules(rules: Union[str, Path, Dict, List]) -> List[BaseCheck]:
+        """Resolve ``rules`` to a list of ``BaseCheck`` instances."""
+        from sparkdqx.rules.rule_loader import RuleLoader
+
+        if isinstance(rules, list) and all(isinstance(r, BaseCheck) for r in rules):
+            return rules
+        if isinstance(rules, (str, Path)):
+            p = str(rules)
+            if p.endswith((".yaml", ".yml")):
+                return RuleLoader.from_yaml(p)
+            if p.endswith(".json"):
+                return RuleLoader.from_json(p)
+            raise ValueError(
+                f"Cannot infer format from path '{p}'. "
+                "Use a .yaml, .yml, or .json extension."
+            )
+        if isinstance(rules, (dict, list)):
+            return RuleLoader.from_dict(rules)
+        raise TypeError(
+            f"'rules' must be a path string, dict, list, or List[BaseCheck], "
+            f"got {type(rules).__name__}."
+        )
 
     def start(self, streaming_df: DataFrame) -> StreamingQuery:
         """Attach the DQ foreachBatch handler and start the streaming query.

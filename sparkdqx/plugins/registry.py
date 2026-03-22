@@ -69,7 +69,16 @@ class PluginRegistry:
         """
         if not issubclass(check_cls, BaseCheck):
             raise TypeError(f"{check_cls} must be a subclass of BaseCheck.")
-        key = name or check_cls.check_id if hasattr(check_cls, "check_id") else check_cls.__name__
+        if name:
+            key = name
+        else:
+            # check_id is an abstract property on BaseCheck subclasses; access it
+            # via a temporary instance (all BaseCheck constructors use keyword-only
+            # args with defaults, so zero-arg instantiation works).
+            try:
+                key = check_cls().check_id
+            except Exception:
+                key = check_cls.__name__
         cls._registry[key] = check_cls
         logger.debug("Manually registered plugin check: %s", key)
 

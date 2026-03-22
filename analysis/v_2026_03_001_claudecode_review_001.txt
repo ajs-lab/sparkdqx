@@ -1,0 +1,733 @@
+sparkdqx – Claude Code Comprehensive Review
+Review Date: 2026-03-20
+Reviewer: Claude Code (claude-sonnet-4-6)
+Branch: v_2026_03_001
+Version: 0.1.0-beta
+
+════════════════════════════════════════════════════════════════
+EXECUTIVE SUMMARY
+════════════════════════════════════════════════════════════════
+
+sparkdqx (published as ajslab-sparkdqx) is a predicate-first Apache Spark data quality
+library with solid architectural foundations and well-considered design principles.
+The core engine is sound, the separation of concerns is clean, and the design
+documentation is thorough. However, the library has several high-severity
+implementation gaps and API mismatches that prevent it from running as documented.
+At Beta 0.1.0, the library requires targeted fixes before production use.
+
+Overall Assessment: NEEDS FIXES – strong design, broken API surface.
+
+════════════════════════════════════════════════════════════════
+1. PROJECT OVERVIEW
+════════════════════════════════════════════════════════════════
+
+Purpose
+-------
+A lightweight, composable Spark data quality framework. Validates DataFrames at
+three tiers:
+  - Metadata tier: schema-level checks, no Spark job required
+  - Row tier:      per-row Column expressions (Catalyst-native)
+  - Dataset tier:  aggregate checks requiring Spark Actions
+
+Supports both batch DataFrames and Structured Streaming pipelines.
+
+Core Design Principles (from design spec & code)
+-------------------------------------------------
+1. Predicate-First Evaluation – error expressions run only on failing rows.
+2. Lazy Evaluation – engine.run() returns unevaluated DataFrames; no Action inside
+   the library. The caller controls when work executes.
+3. Binary Split Guarantee – pass_df ∪ quarantine_df == source_df (no row loss,
+   no duplication).
+4. Opt-In Warning Mode – WARNING checks are entirely skipped when warnings=False.
+5. Single-Pass Evaluation – all checks applied in one withColumn chain.
+6. No Python UDFs – all Column expressions are Catalyst-native for predicate
+   pushdown and partition pruning.
+7. DQ Pillar Annotations – every check tagged with one or more of:
+   COMPLETENESS, VALIDITY, UNIQUENESS, CONSISTENCY, TIMELINESS,
+   CONFORMITY, ACCURACY, CUSTOM.
+8. Metadata Checks Without Spark – operate on df.schema (Python StructType only).
+
+Technology Stack
+----------------
+- Python >= 3.9
+- PySpark >= 3.3 (optional install extra: spark)
+- PyYAML >= 6.0 (rule loading)
+- importlib-metadata >= 4.0 (Python < 3.10 plugin discovery)
+- Dev: pytest, ruff, mypy, pre-commit
+
+════════════════════════════════════════════════════════════════
+2. PROJECT STRUCTURE
+════════════════════════════════════════════════════════════════
+
+sparkdqx/
+├── pyproject.toml                   Project metadata and dependencies
+├── README.md                        Quick start and feature overview
+├── CHANGELOG.md                     Version 0.1.0 feature list
+├── docs/TECHNICAL_GUIDE.md          Internal architecture and code navigation
+├── requirements/DESIGN_SPEC.md      Comprehensive design specification (~800 lines)
+├── analysis/                        Review files (this file lives here)
+└── sparkdqx/                        Main package
+    ├── __init__.py                  Public API re-exports
+    ├── _config.py                   Global defaults (DEFAULT_NULL_EQUIVALENTS)
+    ├── py.typed                     PEP 561 marker
+    ├── core/
+    │   ├── constants.py             Pillar, Severity, ErrorType enums
+    │   ├── annotations.py           @dq_pillar decorator
+    │   └── models.py                BaseCheck abstract class, result dataclasses
+    ├── checks/
+    │   ├── primitives/              7 atomic check classes
+    │   ├── semantic/                11 composed check classes
+    │   ├── sql/                     SQLExpressionCheck
+    │   ├── metadata/                4 schema-only checks + runner
+    │   └── dataset/                 4 aggregate checks + runner
+    ├── engine/
+    │   ├── evaluator.py             DQEngine (public batch entry point)
+    │   ├── predicate_engine.py      PredicateEngine (internal core algorithm)
+    │   ├── streaming.py             StreamingDQEngine
+    │   └── summary.py               validation_summary() count-only mode
+    ├── rules/
+    │   ├── registry.py              check_id → class mapping
+    │   ├── rule_loader.py           YAML/JSON/dict loading
+    │   ├── rule_builder.py          Fluent Python API
+    │   └── rule_validator.py        Structural/semantic/schema validation
+    └── plugins/
+        └── registry.py             PluginRegistry (entry_points discovery)
+
+tests/
+├── conftest.py                      Shared SparkSession fixtures
+├── fixtures/rules/valid_rules.yaml  Example YAML rules
+└── unit/
+    ├── checks/primitives/           Primitive check tests
+    ├── checks/semantic/             Semantic check tests
+    ├── engine/test_dq_engine.py     Integration tests
+    └── rules/test_rule_validator.py Rule validation tests
+
+Total: ~64 Python files across library and tests.
+
+════════════════════════════════════════════════════════════════
+3. ARCHITECTURE ANALYSIS
+════════════════════════════════════════════════════════════════
+
+3.1 BaseCheck Contract
+----------------------
+All row-level checks subclass BaseCheck and implement two methods:
+
+  predicate_expr(self) -> Column
+    Returns True for VALID rows. Catalyst-native. Evaluated for every row.
+
+  error_expr(self) -> Column
+    Returns an error message string. Only evaluated where predicate is False.
+
+Metadata and dataset checks are duck-typed (not BaseCheck subclasses), exposing
+a .run() method instead. The design spec is inconsistent about this (see Issues).
+
+3.2 Three Entry Points
+----------------------
+1. Full Evaluation (DQEngine.run)
+   - Returns lazy DQResult(pass_df, quarantine_df, run_id, suite_name)
+   - Predicate-first: boolean flags computed first, then errors only on failures
+   - Single withColumn chain transformation pass
+
+2. Count-Only Mode (validation_summary)
+   - Single .agg() Action collecting per-check fail counts
+   - Returns ValidationSummary Python dataclass (not a DataFrame)
+   - Intended for CI gates and monitoring dashboards
+
+3. Metadata Checks (run_metadata_checks)
+   - Pure Python, no Spark job
+   - Operates on df.schema only
+   - Returns list of MetadataCheckResult objects
+
+3.3 PredicateEngine Core Algorithm
+-----------------------------------
+Step 1: For each ERROR check, create boolean flag:
+        __dqx_flag_i__ = ~check.predicate_expr()
+Step 2: OR all flags → __dqx_any_error__ combined indicator
+Step 3: Split via .filter() → pass_staged, quarantine_staged
+Step 4: Drop internal flag columns from pass_df
+Step 5: Attach _dqx_errors struct-array to quarantine_df
+        Fields: check_id, column, message, pillar, severity
+Step 6: Add _dqx_run_id (UUID) and _dqx_run_ts (ISO timestamp) to quarantine
+Step 7: If warnings=True, build _dqx_warnings struct-array
+
+3.4 Pillar Resolution Order
+----------------------------
+1. User-provided pillar_override (from YAML/builder)
+2. @dq_pillar(...) class decorator
+3. default_pillar class variable
+4. Pillar.CUSTOM (final fallback)
+
+3.5 Output Schema
+-----------------
+pass_df (production mode):
+  - All source columns only (no _dqx_* columns)
+  - With warnings=True: + _dqx_warnings (array<struct<...>>)
+
+quarantine_df:
+  - All source columns
+  - _dqx_errors       array<struct<check_id, column, message, pillar, severity>>
+  - _dqx_run_id       string (UUID)
+  - _dqx_run_ts       timestamp (UTC)
+  - _dqx_batch_id     long (streaming only)
+  - With warnings=True: + _dqx_warnings
+
+3.6 Check Inventory
+-------------------
+Primitives (7):
+  NotNullCheck         – configurable null_equivalents list
+  NullCheck            – assert IS null (for exclusion logic)
+  RangeCheck           – numeric/date bounds [min, max], inclusive/exclusive
+  RegexCheck           – Catalyst rlike, default pillar CONFORMITY
+  ComparisonCheck      – operators: >, <, >=, <=, ==, !=
+  LengthCheck          – string length min/max
+  AllowedValuesCheck   – in_set / not_in_set validation
+
+Semantic (11, delegate to primitives):
+  EmailCheck, URLCheck, UUIDCheck, PhoneCheck,
+  IPv4Check, USPostalCodeCheck,
+  PositiveCheck (→ ComparisonCheck > 0),
+  NonNegativeCheck (→ ComparisonCheck >= 0),
+  NotEmptyCheck (→ NotNullCheck + LengthCheck)
+
+SQL (1):
+  SQLExpressionCheck   – universal escape hatch for any Spark SQL boolean
+
+Metadata (4, no Spark job):
+  ColumnExistenceCheck, DataTypeCheck, NullableCheck, ColumnCountCheck
+
+Dataset (4, aggregation):
+  UniquenessCheck, CompletenessCheck, RowCountCheck, FreshnessCheck
+
+3.7 Rule Definition
+--------------------
+YAML example:
+  suite: customer_dq
+  checks:
+    - check_id: is_not_null
+      column: customer_id
+      severity: ERROR
+    - check_id: value_between
+      column: age
+      params: {min: 0, max: 130}
+
+Fluent Python API:
+  rules = (RuleBuilder()
+      .add_not_null("customer_id", null_equivalents=["N/A", ""])
+      .add_range("age", min_val=0, max_val=130)
+      .add_email("email", severity=Severity.WARNING)
+      .build())
+
+Loading pipeline:
+  RuleLoader.from_yaml(path) → YAML file
+  RuleLoader.from_json(path) → JSON file
+  RuleLoader.from_dict(data) → Python dict
+
+3.8 Plugin System
+-----------------
+PluginRegistry scans entry_points group sparkdqx.checks for installed plugins.
+Plugin contract:
+  1. Subclass BaseCheck
+  2. Declare entry point in plugin's pyproject.toml
+  3. Or manually: PluginRegistry.register(MyCustomCheck)
+
+Critical flaw: PluginRegistry.load() is never invoked by any code path (see Issues).
+
+════════════════════════════════════════════════════════════════
+4. CONFIRMED BUG REPORT
+════════════════════════════════════════════════════════════════
+
+The following issues were identified through direct source code inspection.
+They confirm and extend the findings in v_2026_03_001_codex_review_001.txt.
+
+────────────────────────────────────────────────────────────────
+ISSUE 001 – SEVERITY: HIGH
+Title: Broken fluent API – add_not_null() imports non-existent IsNotNullCheck
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/rules/rule_builder.py:41 (approximately)
+Also: sparkdqx/checks/primitives/null_check.py:23
+      sparkdqx/checks/primitives/__init__.py:1
+
+Description:
+  RuleBuilder.add_not_null() contains:
+    from sparkdqx.checks.primitives import IsNotNullCheck
+  The module only defines and exports NotNullCheck. The import fails at runtime
+  with ImportError. The README quick-start code path is therefore broken.
+
+Impact: The primary documented API entry point cannot run.
+
+Fix: Rename the import in rule_builder.py to NotNullCheck, or alias it.
+
+────────────────────────────────────────────────────────────────
+ISSUE 002 – SEVERITY: HIGH
+Title: Class name disagreement across API, tests, and spec
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/__init__.py:45     (exports NotNullCheck)
+          tests/unit/engine/test_dq_engine.py:13 (imports IsNotNullCheck)
+          requirements/DESIGN_SPEC.md:287 (refers to IsNotNullCheck)
+
+Description:
+  The public __init__.py exports NotNullCheck.
+  Tests and the design spec reference IsNotNullCheck.
+  Test collection will fail with ImportError on the very first test file that
+  references IsNotNullCheck.
+
+Impact: Test suite cannot run. Documentation is misleading.
+
+Fix: Canonicalize on one name throughout (NotNullCheck is the actual implementation),
+     update spec and tests to match, or add IsNotNullCheck as a backward-compatible
+     alias in __init__.py.
+
+────────────────────────────────────────────────────────────────
+ISSUE 003 – SEVERITY: HIGH
+Title: Plugin auto-discovery never invoked
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/plugins/registry.py:29 (PluginRegistry.load defined)
+          sparkdqx/rules/rule_loader.py:15 (never calls load)
+          docs/TECHNICAL_GUIDE.md:314 (claims auto-discovery is automatic)
+
+Description:
+  PluginRegistry.load() scans entry_points but is never called by any code path.
+  Additionally, RuleLoader consults only its own internal registry; it never
+  merges PluginRegistry registrations. Result: plugins installed via entry_points
+  cannot be referenced by check_id in YAML/JSON rules.
+
+Impact: The documented plugin system does not function at all.
+
+Fix:
+  1. Call PluginRegistry.load() during DQEngine.__init__ or at module import time.
+  2. Merge PluginRegistry entries into RuleLoader's registry before check lookup.
+
+────────────────────────────────────────────────────────────────
+ISSUE 004 – SEVERITY: HIGH
+Title: PluginRegistry.register() stores property object, not string key
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/plugins/registry.py:60
+
+Description:
+  register() uses check_cls.check_id (accessed on the class) as the registry key.
+  For checks where check_id is a @property, this stores the property descriptor
+  object rather than the string value. Subsequent registry lookups by string
+  check_id will fail silently (KeyError or wrong match).
+
+Impact: Manual plugin registration via the documented README example does not
+        register a usable string key.
+
+Fix: Instantiate a temporary object to get the string value, or use a separate
+     class-level attribute (e.g., check_id_str: str = "my_check") that is not
+     a property.
+
+────────────────────────────────────────────────────────────────
+ISSUE 005 – SEVERITY: MEDIUM
+Title: ValidationSummary missing documented to_json() and to_html() methods
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/core/models.py:167 (ValidationSummary class)
+          sparkdqx/engine/summary.py:101
+          README.md:78 (documents to_json)
+          requirements/DESIGN_SPEC.md:598 (documents to_html)
+
+Description:
+  ValidationSummary only implements show() and to_dict(). The README and design
+  spec both document to_json() and to_html() methods that do not exist.
+  Additionally, pass_count is returned as total_rows and quarantine_count as 0,
+  explicitly marked as approximations in the source, while the spec treats these
+  as accurate summary fields.
+
+Impact: Any code using to_json() or to_html() will raise AttributeError.
+        Monitoring use cases relying on accurate pass/quarantine counts are misled.
+
+Fix:
+  1. Implement to_json() (wraps to_dict()) and to_html() (simple HTML table).
+  2. Fix pass_count and quarantine_count to reflect actual engine output.
+
+────────────────────────────────────────────────────────────────
+ISSUE 006 – SEVERITY: MEDIUM
+Title: Warning-mode output schema inconsistent with documentation
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/engine/predicate_engine.py:190
+          requirements/DESIGN_SPEC.md:83
+          docs/TECHNICAL_GUIDE.md:270
+
+Description:
+  Two inconsistencies observed:
+  a) When warnings=True but no warning checks exist, the no-error path adds
+     _dqx_warnings as array<string> instead of the documented
+     array<struct<check_id, column, message, pillar, severity>>.
+  b) When warnings=True but there are no warning checks, the _dqx_warnings
+     column is not added to the DataFrame at all, silently violating the
+     documented schema contract.
+
+Impact: Downstream consumers relying on the _dqx_warnings schema will encounter
+        schema drift or missing columns.
+
+Fix: Always add _dqx_warnings when warnings=True, using the documented struct
+     schema (empty array when no warnings triggered).
+
+────────────────────────────────────────────────────────────────
+ISSUE 007 – SEVERITY: MEDIUM
+Title: StreamingDQEngine constructor signature disagrees with documentation
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/engine/streaming.py:46
+          requirements/DESIGN_SPEC.md:587
+
+Description:
+  The design spec and examples construct StreamingDQEngine(rules=...) where
+  rules is a RuleBuilder/YAML path. The actual constructor only accepts checks
+  (a list of instantiated BaseCheck objects). Users following documented examples
+  will receive a TypeError.
+  Additionally, documentation claims metadata checks run once at stream start,
+  but no metadata-check path exists in the implementation.
+
+Impact: Streaming usage via documented API fails immediately.
+
+Fix:
+  1. Align the constructor to accept rules and delegate to RuleLoader internally,
+     matching the documented interface.
+  2. Add optional metadata-check execution at stream start, or remove the claim.
+
+────────────────────────────────────────────────────────────────
+ISSUE 008 – SEVERITY: MEDIUM
+Title: "Guaranteed single scan" claim unsubstantiated
+────────────────────────────────────────────────────────────────
+Location: sparkdqx/engine/predicate_engine.py:56
+          requirements/DESIGN_SPEC.md:567
+
+Description:
+  The design spec asserts "truly one scan guaranteed" for write_all() with
+  partition_by_route=True. The implementation unions the already-split pass_df
+  and quarantine_df. Spark's logical plan may still execute as two branches over
+  the same lineage, so the single-scan guarantee is stronger than the code proves
+  without explicit caching or checkpointing.
+
+Impact: Performance claims may be misleading; users may observe double-scans
+        without realizing this.
+
+Fix: Either cache/checkpoint the source DataFrame before splitting and document
+     the caching requirement, or soften the claim to "aims to minimize scans".
+
+────────────────────────────────────────────────────────────────
+ISSUE 009 – SEVERITY: LOW
+Title: Documented modules/features absent from repository
+────────────────────────────────────────────────────────────────
+Location: requirements/DESIGN_SPEC.md:122
+
+Description:
+  The design spec references the following that do not exist in the repo:
+    - reporting/ module (HTML/JSON reports)
+    - utils/ module
+    - schema_check.py
+    - stat_check.py
+    - date_format_check.py
+    - base_plugin.py
+    - loader.py
+    - CLI tool
+    - docs-site example files
+    - Structured observability/logging module
+
+Impact: Users following the spec will look for non-existent APIs. Indicates
+        the spec was written ahead of implementation.
+
+Fix: Mark unimplemented spec sections as "Planned (not yet implemented)" until
+     they are delivered.
+
+────────────────────────────────────────────────────────────────
+ISSUE 010 – SEVERITY: LOW
+Title: Internal documentation inconsistency on BaseCheck inheritance model
+────────────────────────────────────────────────────────────────
+Location: requirements/DESIGN_SPEC.md:108  (says all checks inherit BaseCheck)
+          docs/TECHNICAL_GUIDE.md:161      (says dataset checks are duck-typed)
+          docs/TECHNICAL_GUIDE.md:190      (says metadata checks are duck-typed)
+
+Description:
+  The spec says "every check class is decorated with @dq_pillar(...) and inherits
+  BaseCheck", but the technical guide clarifies dataset and metadata checks are
+  duck-typed and do not subclass BaseCheck. The contradiction will confuse
+  contributors writing new checks.
+
+Fix: Align docs on the actual model. BaseCheck = row-level only. Dataset and
+     metadata checks implement a separate duck-typed protocol. Consider defining
+     an explicit Protocol class for mypy compatibility.
+
+════════════════════════════════════════════════════════════════
+5. DESIGN QUALITY ASSESSMENT
+════════════════════════════════════════════════════════════════
+
+Strengths
+---------
++ Predicate-first evaluation is a genuinely good idea. Error expression computation
+  only on failing rows is a meaningful performance win for large datasets with low
+  failure rates.
+
++ Lazy evaluation contract (no Actions inside the library) is correctly honored by
+  the core engine. This is critical for allowing Spark plan optimization and user
+  control over execution.
+
++ Binary split guarantee (pass ∪ quarantine = source) is a strong correctness
+  invariant and well-implemented in PredicateEngine.
+
++ Clean tier separation: metadata / row / dataset checks are conceptually distinct
+  and implemented in distinct modules with distinct runners.
+
++ No Python UDFs. All Column expressions are Catalyst-native. This enables
+  predicate pushdown and partition pruning—important at scale.
+
++ Primitive → Semantic delegation pattern is clean. Semantic checks compose
+  primitives rather than duplicating logic (e.g., PositiveCheck delegates to
+  ComparisonCheck).
+
++ DQ Pillar annotation system provides structured metadata that enables
+  coverage reporting via suite_pillars() and uncovered_pillars().
+
++ RuleValidator provides layered validation (structural → semantic → schema),
+  with appropriate separation between checks that require a DataFrame and those
+  that do not.
+
++ py.typed marker for PEP 561 compliance is good practice for a library.
+
++ Design documentation is comprehensive. The DESIGN_SPEC.md is 800+ lines and
+  covers motivation, design decisions, APIs, and invariants.
+
+Weaknesses
+----------
+- Plugin system is designed but non-functional. This is the largest gap between
+  design intent and implementation. It is high-priority to fix since it is
+  central to extensibility.
+
+- The public API surface (RuleBuilder, StreamingDQEngine) has import errors and
+  signature mismatches that prevent documented workflows from executing.
+
+- ValidationSummary is incomplete. It promises count accuracy and output methods
+  (to_json, to_html) that are not implemented.
+
+- Check ID naming is inconsistent (IsNotNullCheck vs NotNullCheck), suggesting
+  a mid-development rename was not fully propagated through the codebase.
+
+- The three entry points (DQEngine.run, validation_summary, run_metadata_checks)
+  have no unifying top-level function. This is fine architecturally, but the
+  README could more clearly guide users to the right entry point for their use case.
+
+════════════════════════════════════════════════════════════════
+6. CODE QUALITY ASSESSMENT
+════════════════════════════════════════════════════════════════
+
+Type Hints
+----------
+All public classes and methods carry type hints. The py.typed marker is present,
+enabling downstream mypy checks. mypy config uses ignore_missing_imports=true,
+which may hide type errors in PySpark-dependent code. This is pragmatic given
+PySpark's incomplete type stubs but should be noted.
+
+Linting
+-------
+ruff is configured as the linter. Configuration appears present in pyproject.toml.
+No evidence of CI enforcement, but pre-commit is listed as a dev dependency,
+suggesting hooks are intended.
+
+Testing
+-------
+The test suite covers:
+  - Primitive checks (basic predicate/error logic)
+  - Semantic checks (pattern validation)
+  - DQEngine integration (pass/quarantine split, output columns, warnings mode)
+  - RuleValidator (structural/semantic/schema error detection)
+
+Coverage gaps:
+  - Metadata checks have no dedicated tests
+  - Dataset checks have no dedicated tests
+  - SQLExpressionCheck has minimal tests
+  - Streaming engine has no tests
+  - Plugin registration/discovery has no tests
+  - Rule loading (YAML, JSON, dict) has limited coverage
+
+Critical: Test collection will fail immediately because test_dq_engine.py imports
+IsNotNullCheck, which does not exist (see Issue 002). No tests can run until
+Issue 001/002 is resolved.
+
+Testability
+-----------
+conftest.py provides shared SparkSession and sample DataFrame fixtures. The fixture
+design is appropriate. Session-scoped SparkSession is correct for unit tests to
+avoid repeated JVM startup overhead.
+
+Code Organization
+-----------------
+Module structure is logical and well-organized. Public API is centralized in
+sparkdqx/__init__.py with explicit re-exports. Internal modules use underscore-
+prefixed names (_config.py) to signal private status. No circular imports observed.
+
+════════════════════════════════════════════════════════════════
+7. DOCUMENTATION ASSESSMENT
+════════════════════════════════════════════════════════════════
+
+README.md
+---------
+Good quick-start guide. However:
+  - The quick-start example uses the broken RuleBuilder.add_not_null() path.
+  - Documents to_json() and summary outputs not yet implemented.
+  - Plugin example uses registration that has a property-key bug.
+
+DESIGN_SPEC.md (requirements/)
+-------------------------------
+Comprehensive and well-written. Covers motivation, design decisions, invariants,
+and API contracts. The main issue is it was written ahead of implementation and
+several sections describe planned-but-not-yet-built features without flagging them
+as such. Internally inconsistent on the BaseCheck inheritance model.
+
+TECHNICAL_GUIDE.md (docs/)
+---------------------------
+Good internal architecture reference. Accurately describes the predicate engine
+algorithm and pillar resolution order. The sections on dataset/metadata check duck-
+typing contradict the design spec (see Issue 010), but the technical guide is
+likely more accurate to the actual code.
+
+CHANGELOG.md
+------------
+Covers 0.1.0 feature list. Adequate for a first release.
+
+════════════════════════════════════════════════════════════════
+8. DEPENDENCY & PACKAGING ASSESSMENT
+════════════════════════════════════════════════════════════════
+
+pyproject.toml is well-structured with:
+  - Core dependencies minimal (pyyaml only; pyspark is optional)
+  - Clear optional extras: spark, dev, docs
+  - Python >=3.9 constraint appropriate
+  - Apache 2.0 license declared
+
+The choice to make pyspark optional is good library design — it allows importing
+sparkdqx (for type checking, rule building) without requiring a full Spark
+installation.
+
+No pinned upper bounds on dependencies, which is appropriate for a library (avoid
+dependency hell for end users).
+
+════════════════════════════════════════════════════════════════
+9. SECURITY OBSERVATIONS
+════════════════════════════════════════════════════════════════
+
+SQLExpressionCheck passes user-supplied SQL strings to Spark's expr() function.
+This is not a security issue in the traditional sense (SQL injection against a
+database), but could lead to unintended behavior or plan errors if rule files
+come from untrusted sources. The RuleValidator performs some validation on SQL
+expressions, which partially mitigates this.
+
+The plugin system loads arbitrary Python classes via entry_points. This is
+standard Python packaging practice. Plugins must be explicitly installed, so
+the attack surface is limited to the install-time trust boundary.
+
+No credentials, secrets, or sensitive data patterns were observed in the codebase.
+
+════════════════════════════════════════════════════════════════
+10. MATURITY ASSESSMENT
+════════════════════════════════════════════════════════════════
+
+Category              Status        Notes
+──────────────────── ────────────  ────────────────────────────────────────────
+Core Engine           Solid         PredicateEngine algorithm is correct
+Row-Level Checks      Solid         Primitives and semantics well-implemented
+Metadata Checks       Functional    No tests
+Dataset Checks        Functional    No tests
+Rule Loading          Partial       YAML/JSON loading works; plugin merge missing
+Rule Validation       Good          Layered validation is well-designed
+Fluent API            Broken        ImportError on add_not_null()
+Plugin System         Non-functional PluginRegistry.load() never called
+Streaming Engine      Partial       Functional but signature mismatch with docs
+ValidationSummary     Incomplete    Missing to_json/to_html, inaccurate counts
+Test Suite            Non-runnable  Import errors on IsNotNullCheck
+Documentation         Good draft    Some sections ahead of implementation
+Packaging             Good          Clean pyproject.toml, optional pyspark
+
+Overall Completeness: ~65-70% of documented features functional.
+Production Readiness: NOT READY – requires fixes listed below.
+
+════════════════════════════════════════════════════════════════
+11. PRIORITIZED RECOMMENDATIONS
+════════════════════════════════════════════════════════════════
+
+Priority 1 – Fix Before Any Release Testing
+--------------------------------------------
+[P1-01] Fix IsNotNullCheck → NotNullCheck naming across rule_builder.py, tests,
+        and design spec. Pick one canonical name and apply it everywhere.
+        Files: sparkdqx/rules/rule_builder.py, tests/unit/engine/test_dq_engine.py,
+               requirements/DESIGN_SPEC.md
+
+[P1-02] Fix PluginRegistry.register() to use string check_id, not property object.
+        Files: sparkdqx/plugins/registry.py:60
+
+[P1-03] Call PluginRegistry.load() during DQEngine initialization and merge
+        plugin entries into RuleLoader's registry.
+        Files: sparkdqx/engine/evaluator.py, sparkdqx/rules/rule_loader.py
+
+Priority 2 – Fix Before Documentation Matches Code
+----------------------------------------------------
+[P2-01] Implement ValidationSummary.to_json() and to_html().
+        Fix pass_count / quarantine_count to use real values from DQResult.
+        Files: sparkdqx/core/models.py, sparkdqx/engine/summary.py
+
+[P2-02] Fix warning-mode output: always emit _dqx_warnings column with consistent
+        array<struct> schema when warnings=True (empty array, not absent).
+        Files: sparkdqx/engine/predicate_engine.py
+
+[P2-03] Align StreamingDQEngine constructor to accept rules= parameter as per docs,
+        or update documentation to match actual constructor signature.
+        Files: sparkdqx/engine/streaming.py, requirements/DESIGN_SPEC.md
+
+Priority 3 – Improve Quality and Accuracy
+------------------------------------------
+[P3-01] Resolve BaseCheck inheritance inconsistency in documentation. Define an
+        explicit duck-typed Protocol for metadata/dataset checks.
+        Files: requirements/DESIGN_SPEC.md, docs/TECHNICAL_GUIDE.md
+
+[P3-02] Audit and mark unimplemented spec sections as "Planned". Avoids user
+        confusion when looking for APIs that don't exist yet.
+        Files: requirements/DESIGN_SPEC.md
+
+[P3-03] Soften or qualify "guaranteed single scan" write_all() claim.
+        Files: requirements/DESIGN_SPEC.md, sparkdqx/engine/predicate_engine.py
+
+[P3-04] Add tests for metadata checks, dataset checks, streaming engine, and
+        plugin registration to reach meaningful coverage.
+        Files: tests/unit/checks/metadata/, tests/unit/checks/dataset/,
+               tests/unit/engine/test_streaming.py
+
+════════════════════════════════════════════════════════════════
+12. INVARIANTS TO PRESERVE DURING FIXES
+════════════════════════════════════════════════════════════════
+
+The following design guarantees must be maintained through all changes:
+
+1. pass_df.count() + quarantine_df.count() == source_df.count()
+   (no row loss, no duplication)
+
+2. engine.run() triggers zero Spark Actions
+   (returns lazy DataFrames only)
+
+3. error_expr() is never evaluated on rows where predicate_expr() returned True
+
+4. WARNING Column expressions are never constructed when warnings=False
+
+5. pass_df has no _dqx_* columns in production mode (warnings=False)
+
+6. _dqx_errors schema is fixed regardless of check count or configuration
+
+════════════════════════════════════════════════════════════════
+APPENDIX: FILE REFERENCE MAP
+════════════════════════════════════════════════════════════════
+
+Core algorithm:   sparkdqx/engine/predicate_engine.py
+Public API:       sparkdqx/engine/evaluator.py + sparkdqx/__init__.py
+Check contract:   sparkdqx/core/models.py
+Enums/constants:  sparkdqx/core/constants.py
+Null check impl:  sparkdqx/checks/primitives/null_check.py
+Rule loading:     sparkdqx/rules/rule_loader.py
+Rule validation:  sparkdqx/rules/rule_validator.py
+Fluent API:       sparkdqx/rules/rule_builder.py
+Plugin system:    sparkdqx/plugins/registry.py
+Streaming:        sparkdqx/engine/streaming.py
+Summary:          sparkdqx/engine/summary.py
+Design spec:      requirements/DESIGN_SPEC.md
+Tech guide:       docs/TECHNICAL_GUIDE.md
+Prior review:     analysis/v_2026_03_001_codex_review_001.txt
+
+════════════════════════════════════════════════════════════════
+END OF REVIEW
+════════════════════════════════════════════════════════════════

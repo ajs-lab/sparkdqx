@@ -44,8 +44,8 @@ class RuleBuilder:
         null_equivalents: Optional[List[str]] = None,
         severity: Severity = Severity.ERROR,
     ) -> "RuleBuilder":
-        from sparkdqx.checks.primitives.null_check import IsNotNullCheck
-        return self.add(IsNotNullCheck(
+        from sparkdqx.checks.primitives.null_check import NotNullCheck
+        return self.add(NotNullCheck(
             column=column, null_equivalents=null_equivalents, severity=severity,
         ))
 

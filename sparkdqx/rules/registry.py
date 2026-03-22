@@ -49,10 +49,24 @@ _REGISTRY: Optional[Dict[str, type]] = None
 
 
 def get_registry() -> Dict[str, type]:
-    """Return the shared registry, building it on first call."""
+    """Return the shared registry, building it on first call.
+
+    Plugin checks discovered via ``sparkdqx.checks`` entry_points are merged in
+    on the first call so they are available in YAML/JSON rule loading.
+    """
     global _REGISTRY
     if _REGISTRY is None:
         _REGISTRY = build_registry()
+        # Merge plugin registrations discovered via entry_points.
+        # Plugins do NOT override built-in check_ids.
+        try:
+            from sparkdqx.plugins.registry import PluginRegistry
+            PluginRegistry.load()
+            for check_id, cls in PluginRegistry._registry.items():
+                if check_id not in _REGISTRY:
+                    _REGISTRY[check_id] = cls
+        except Exception:
+            pass  # fail-soft: plugins missing should not block built-ins
     return _REGISTRY
 
 

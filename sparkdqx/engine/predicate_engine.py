@@ -62,8 +62,12 @@ class DQResult(NamedTuple):
     ) -> None:
         """Write pass and quarantine in a single partitioned write.
 
-        Uses ``_dqx_route`` as the partition column to guarantee one source
-        scan regardless of Spark DAG fusion behaviour.
+        When ``partition_by_route=True``, unions pass and quarantine rows into one
+        DataFrame partitioned by ``_dqx_route``.  This gives Spark's optimizer the
+        best opportunity to fuse the two branches into a single source scan, but the
+        outcome depends on the chosen storage format and Spark's DAG fusion heuristics.
+        For a guaranteed single scan, cache the source DataFrame before calling
+        ``DQEngine.run()``.
 
         Parameters
         ----------
@@ -76,7 +80,7 @@ class DQResult(NamedTuple):
         partition_by_route:
             When ``True`` (default), writes one DataFrame partitioned by
             ``_dqx_route``. When ``False``, writes pass and quarantine
-            separately (relies on DAG fusion).
+            separately.
         """
         if partition_by_route:
             combined = self.pass_df.withColumn(_COL_ROUTE, F.lit("pass")).unionByName(
@@ -229,7 +233,8 @@ class PredicateEngine:
     def _attach_warnings(self, df: DataFrame) -> DataFrame:
         """Append ``_dqx_warnings`` struct-array column (diagnostic mode)."""
         if not self._warning_checks:
-            return df.withColumn(_COL_WARNINGS, F.array().cast(ArrayType(StringType())))
+            # Always use the documented struct schema — empty array, never array<string>
+            return df.withColumn(_COL_WARNINGS, F.array().cast(ArrayType(_ERROR_STRUCT)))
 
         warning_structs = []
         for check in self._warning_checks:

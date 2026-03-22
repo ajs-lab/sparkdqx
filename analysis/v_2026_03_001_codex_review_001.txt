@@ -1,0 +1,29 @@
+Findings
+
+- High: the fluent API's add_not_null() is broken. It imports IsNotNullCheck, but the implementation only defines/exports NotNullCheck, so the README quick start cannot work as written. See sparkdqx/rules/rule_builder.py:41, sparkdqx/checks/primitives/null_check.py:23, and sparkdqx/checks/primitives/__init__.py:1. This also contradicts the README example at README.md:43.
+
+- High: the public API/docs/test suite disagree on the null-check class name. The code exports NotNullCheck, while tests and the design spec refer to IsNotNullCheck; if pytest were installed, test collection would fail on the import alone. See sparkdqx/__init__.py:45, tests/unit/engine/test_dq_engine.py:13, and requirements/DESIGN_SPEC.md:287.
+
+- High: the plugin story is not fulfilled. The docs say plugin auto-discovery is called automatically, but nothing invokes PluginRegistry.load(). Separately, RuleLoader only consults its own registry and never merges plugin registrations, so discovered plugins are not usable from YAML/JSON. See docs/TECHNICAL_GUIDE.md:314, sparkdqx/plugins/registry.py:29, and sparkdqx/rules/rule_loader.py:15.
+
+- High: manual plugin registration is also buggy for normal checks that expose check_id as a property. PluginRegistry.register() stores check_cls.check_id from the class, which is a property object, not the string check id. The README plugin example therefore does not actually register a usable string key. See README.md:140 and sparkdqx/plugins/registry.py:60.
+
+- Medium: validation_summary() does not satisfy its documented contract. The docs show summary.to_json(...) and summary.to_html(...), but ValidationSummary only implements show() and to_dict(). It also returns pass_count=total and quarantine_count=0, explicitly as approximations, while the spec presents these as real summary fields. See README.md:78, requirements/DESIGN_SPEC.md:598, sparkdqx/core/models.py:167, and sparkdqx/engine/summary.py:101.
+
+- Medium: warning-mode output is inconsistent with the documented schema. When warnings=True but there are no warning checks, the normal path adds no _dqx_warnings column at all; in the no-error path it adds _dqx_warnings as array<string>, not the documented array<struct>. See requirements/DESIGN_SPEC.md:83, docs/TECHNICAL_GUIDE.md:270, and sparkdqx/engine/predicate_engine.py:190.
+
+- Medium: the streaming docs are out of sync with the code. The spec/example constructs StreamingDQEngine(rules=...), but the constructor only accepts checks. The docs also claim metadata checks run once at stream start, but there is no metadata-check path in the implementation. See requirements/DESIGN_SPEC.md:587 and sparkdqx/engine/streaming.py:46.
+
+- Medium: the "guaranteed single scan" claim for write_all() is not established by the implementation. It unions already-split pass_df and quarantine_df; that may still execute as two branches over the same lineage, so the "truly one scan guaranteed" statement is stronger than the code proves. This is an inference from requirements/DESIGN_SPEC.md:567 and sparkdqx/engine/predicate_engine.py:56.
+
+Claims Not Fulfilled
+
+- The design spec describes many modules/features that do not exist in the repo at all: reporting/, utils/, schema_check.py, stat_check.py, date_format_check.py, base_plugin.py, loader.py, CLI/docs-site/example files, and HTML/JSON reporting. See requirements/DESIGN_SPEC.md:122. They are absent from the actual tree.
+
+- The spec claims "every check class is decorated with @dq_pillar(...)" and elsewhere says every check including dataset checks inherits BaseCheck, but the technical guide later says dataset/metadata checks are duck-typed and not subclasses. The documentation is internally inconsistent on the core model. See requirements/DESIGN_SPEC.md:108, docs/TECHNICAL_GUIDE.md:161, and docs/TECHNICAL_GUIDE.md:190.
+
+- The spec says validation_summary() supports monitoring/reporting outputs like HTML/JSON and structured observability, but the implementation does not provide those APIs. See requirements/DESIGN_SPEC.md:737 and sparkdqx/core/models.py:185.
+
+Notes
+
+I couldn't run the tests here because this environment is missing both pytest and pyspark, so the audit is source-based rather than execution-based. Even so, the broken imports and doc/code mismatches above are directly visible in the repository and are high-confidence issues.

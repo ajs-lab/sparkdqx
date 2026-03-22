@@ -238,6 +238,38 @@ class ValidationSummary:
             },
         }
 
+    def to_json(self, indent: int = 2) -> str:
+        """Serialise the summary to a JSON string."""
+        import json
+        return json.dumps(self.to_dict(), indent=indent)
+
+    def to_html(self) -> str:
+        """Render the summary as a simple HTML table string."""
+        pass_rate = (
+            f"{self.pass_count / self.total_rows * 100:.1f}%"
+            if self.total_rows else "N/A"
+        )
+        rows = "".join(
+            f"<tr><td>{cr.check_id}</td><td>{cr.column or '(dataset)'}</td>"
+            f"<td>{cr.pass_count:,}</td><td>{cr.fail_count:,}</td>"
+            f"<td>{cr.pass_rate * 100:.1f}%</td></tr>"
+            for cr in self.check_results
+        )
+        return (
+            f"<html><body>"
+            f"<h2>sparkdqx – {self.suite_name}</h2>"
+            f"<p>Run ID: {self.run_id} &nbsp;|&nbsp; {self.run_ts.isoformat()}</p>"
+            f"<p>Total rows: {self.total_rows:,} &nbsp;|&nbsp; "
+            f"Passed: {self.pass_count:,} &nbsp;|&nbsp; "
+            f"Quarantined: {self.quarantine_count:,} &nbsp;|&nbsp; "
+            f"Pass rate: {pass_rate}</p>"
+            f"<table border='1' cellpadding='4' cellspacing='0'>"
+            f"<thead><tr><th>Check</th><th>Column</th>"
+            f"<th>Pass</th><th>Fail</th><th>Pass rate</th></tr></thead>"
+            f"<tbody>{rows}</tbody>"
+            f"</table></body></html>"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Rule validator result dataclasses
